@@ -41,7 +41,7 @@ async function ensureAndroidChannels() {
       vibration: true,
     });
 
-    // Calls Channel
+    // Calls Channel - MAX importance to wake locked/killed device
     await notifee.createChannel({
       id: CALL_CHANNEL_ID,
       name: 'Incoming Calls',
@@ -50,6 +50,7 @@ async function ensureAndroidChannels() {
       sound: 'ringtone', // References res/raw/ringtone.wav
       vibration: true,
       lightColor: '#ff0000',
+      bypassDnd: true, // 🔥 Allow call notifications to bypass Do Not Disturb
     });
 
     console.log(
@@ -323,7 +324,7 @@ class NotificationService {
     if (Platform.OS !== 'android') return;
 
     const data = remoteMessage.data || {};
-    const {callerName, callId, type, callerId, sentAt} = data;
+    const {callerName, callId, type, callerId, sentAt, callType} = data;
     const uuid = data.callUUID || generateUUID();
 
     // Check if call is too old (e.g., > 45 seconds) to prevent ghost calls
@@ -341,12 +342,21 @@ class NotificationService {
     }
 
     try {
-      // We will handle CallKeep registration directly in the Background Handler
-      // to avoid race conditions. So we remove the redundant call here.
+      // 🔥 ANDROID KILLED STATE: Show native CallKeep OS-level call UI as primary mechanism.
+      // This uses the Android Telecom ConnectionService which works even when app is killed.
+      console.log(`📞 [NotificationService] Showing CallKeep incoming call UI for: ${uuid}`);
+      RNCallKeep.displayIncomingCall(
+        uuid,
+        callerName || 'Unknown',
+        callerName || 'Unknown',
+        'number',
+        callType === 'video',
+      );
 
+      // Also show Notifee full-screen notification as visual fallback (heads-up banner)
       await notifee.displayNotification({
         id: callId || 'incoming_call',
-        title: `Incoming ${data.callType || 'audio'} call`,
+        title: `📞 Incoming ${data.callType || 'audio'} call`,
         body: `${callerName || 'Someone'} is calling you...`,
         data: {
           ...data,
@@ -362,7 +372,7 @@ class NotificationService {
           smallIcon: 'ic_launcher',
           fullScreenAction: {
             id: 'default',
-            mainComponent: 'FlyConnect',
+            launchActivity: 'default',
           },
           pressAction: {
             id: 'default',
@@ -370,11 +380,11 @@ class NotificationService {
           },
           actions: [
             {
-              title: 'Answer',
+              title: '✅ Answer',
               pressAction: {id: 'answer', launchActivity: 'default'},
             },
             {
-              title: 'Decline',
+              title: '❌ Decline',
               pressAction: {id: 'decline'},
             },
           ],

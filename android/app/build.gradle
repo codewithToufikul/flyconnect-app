@@ -21,8 +21,8 @@ android {
         applicationId "com.flyconnect"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 14
-        versionName "1.4.0"
+        versionCode 17
+        versionName "1.5.2"
     }
 
     signingConfigs {
@@ -56,10 +56,70 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = true
+            useLegacyPackaging = false
         }
         dex {
             useLegacyPackaging = false
+        }
+    }
+}
+
+tasks.whenTaskAdded { task ->
+    // Hook 1: Patch ELF PT_LOAD alignment from 4KB to 16KB
+    if (task.name.startsWith('merge') && task.name.endsWith('NativeLibs')) {
+        task.doLast {
+            def raw = task.name.substring('merge'.length(), task.name.length() - 'NativeLibs'.length())
+            def variant = raw.substring(0, 1).toLowerCase() + raw.substring(1)
+
+            def mergedDir = new File(buildDir, "intermediates/merged_native_libs/${variant}/${task.name}/out/lib")
+            if (!mergedDir.exists()) {
+                mergedDir = new File(buildDir, "intermediates/merged_native_libs/${variant}/out/lib")
+            }
+
+            if (mergedDir.exists()) {
+                println "16KB ELF patch: scanning ${mergedDir}"
+                exec {
+                    commandLine 'python3',
+                        "${rootProject.projectDir}/../scripts/patch_elf_16kb.py",
+                        mergedDir.absolutePath
+                }
+            } else {
+                println "16KB ELF patch: directory not found, skipping"
+            }
+        }
+    }
+
+    // Hook 2: Patch AAB BundleConfig.pb + re-sign
+    if (task.name == 'bundleRelease') {
+        task.doLast {
+            def bundleDir = new File(buildDir, "outputs/bundle/release")
+            def aabFile = new File(bundleDir, "app-release.aab")
+
+            if (aabFile.exists()) {
+                def patchScript = "${rootProject.projectDir}/../scripts/patch_bundleconfig_16kb.py"
+
+                // Patch BundleConfig.pb
+                def patchedTmp = new File(aabFile.parent, "_patched_tmp.aab")
+                println "16KB AAB: patching BundleConfig.pb..."
+                exec { commandLine 'python3', patchScript, aabFile.absolutePath, patchedTmp.absolutePath }
+                aabFile.delete()
+                patchedTmp.renameTo(aabFile)
+
+                // Re-sign with jarsigner
+                if (project.hasProperty('MYAPP_UPLOAD_STORE_FILE')) {
+                    println "16KB AAB: re-signing with jarsigner..."
+                    exec {
+                        commandLine 'jarsigner',
+                            '-keystore', file(MYAPP_UPLOAD_STORE_FILE).absolutePath,
+                            '-storepass', MYAPP_UPLOAD_STORE_PASSWORD,
+                            '-keypass', MYAPP_UPLOAD_KEY_PASSWORD,
+                            aabFile.absolutePath,
+                            MYAPP_UPLOAD_KEY_ALIAS
+                    }
+                }
+
+                println "16KB AAB: done"
+            }
         }
     }
 }

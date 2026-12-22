@@ -102,25 +102,40 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({
     try {
       const storedActionStr = await AsyncStorage.getItem('@pending_call_action');
       const storedDataStr = await AsyncStorage.getItem('@pending_call_data');
+      // 🔥 KEY FIX: Check if this call was cancelled before we process it
+      const cancelledCallId = await AsyncStorage.getItem('@call_cancelled_id');
 
       let finalActionData = null;
 
       if (storedActionStr) {
-        finalActionData = JSON.parse(storedActionStr);
-        console.log('🎁 [CallContext] PERSISTED ACTION FOUND:', finalActionData.action);
-        await AsyncStorage.removeItem('@pending_call_action');
-        await AsyncStorage.removeItem('@pending_call_data');
+        const parsed = JSON.parse(storedActionStr);
+        // Guard: if this call was cancelled in background, skip it
+        if (cancelledCallId && cancelledCallId === parsed.callId) {
+          console.log(`🛡️ [CallContext] Skipping recovered action for CANCELLED call: ${parsed.callId}`);
+          await AsyncStorage.multiRemove(['@pending_call_action', '@pending_call_data', '@call_cancelled_id']);
+        } else {
+          finalActionData = parsed;
+          console.log('🎁 [CallContext] PERSISTED ACTION FOUND:', finalActionData.action);
+          await AsyncStorage.removeItem('@pending_call_action');
+          await AsyncStorage.removeItem('@pending_call_data');
+        }
       } else if (storedDataStr) {
         const data = JSON.parse(storedDataStr);
-        // Check if reasonably fresh (under 60 seconds for cold boot)
-        const age = Date.now() - (data.timestamp || 0);
-        if (age < 60000) {
-          console.log('🎁 [CallContext] PERSISTED DATA FOUND (fresh):', data.callId);
-          finalActionData = { action: 'tapped', ...data };
+        // Guard: if this call was cancelled in background, discard it
+        if (cancelledCallId && cancelledCallId === data.callId) {
+          console.log(`🛡️ [CallContext] Discarding pending call data for CANCELLED call: ${data.callId}`);
+          await AsyncStorage.multiRemove(['@pending_call_data', '@call_cancelled_id']);
         } else {
-          console.log('🗑️ [CallContext] PERSISTED DATA DISCARDED (too old):', age, 'ms');
+          // Check if reasonably fresh (under 60 seconds for cold boot)
+          const age = Date.now() - (data.timestamp || 0);
+          if (age < 60000) {
+            console.log('🎁 [CallContext] PERSISTED DATA FOUND (fresh):', data.callId);
+            finalActionData = { action: 'tapped', ...data };
+          } else {
+            console.log('🗑️ [CallContext] PERSISTED DATA DISCARDED (too old):', age, 'ms');
+          }
+          await AsyncStorage.removeItem('@pending_call_data');
         }
-        await AsyncStorage.removeItem('@pending_call_data');
       }
 
       if (finalActionData) {
@@ -303,14 +318,34 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({
     });
 
     // 3. Call Declined/Cancelled/Ended
-    const handleCallEnd = (data: { callId: string, reason?: string }) => {
+    const handleCallEnd = async (data: { callId: string, reason?: string }) => {
       const now = Date.now();
       console.log(`[DEBUG/Client] Received ${data.reason || 'termination'} signal from socket for callId: ${data.callId}`);
+
+      // 🔥 KEY FIX: Always clear storage for this callId to prevent stale session,
+      // even if we don't have an active session yet (race condition: caller hung up
+      // before receiver opened the app or before socket event arrived).
+      try {
+        const pendingStr = await AsyncStorage.getItem('@pending_call_data');
+        if (pendingStr) {
+          const pending = JSON.parse(pendingStr);
+          if (pending.callId === data.callId) {
+            console.log(`🧹 [CallContext] Clearing stale pending data for cancelled call: ${data.callId}`);
+            await AsyncStorage.multiRemove(['@pending_call_data', '@pending_call_action']);
+          }
+        }
+        // Also save a cancel marker in case app restarts before this runs
+        await AsyncStorage.setItem('@call_cancelled_id', data.callId);
+      } catch (storageErr) {
+        console.warn('⚠️ [CallContext] Storage cleanup error:', storageErr);
+      }
 
       // 🛡️ SECURITY: ONLY clear session if callId matches
       // Use Ref here to avoid stale closure issues.
       if (!activeCallIdRef.current || activeCallIdRef.current !== data.callId) {
-        console.log(`🛡️ [CallContext] Ignored termination for ${data.callId} - Active match is ${activeCallIdRef.current || 'NULL'}.`);
+        console.log(`🛡️ [CallContext] Termination for ${data.callId} - no matching active session (already cleaned storage). Active: ${activeCallIdRef.current || 'NULL'}.`);
+        // Also clear notifications even if no active session
+        NotificationService.getInstance().cancelAllCallNotifications();
         return;
       }
 

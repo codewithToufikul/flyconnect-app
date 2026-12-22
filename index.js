@@ -104,9 +104,26 @@ messaging().setBackgroundMessageHandler(async remoteMessage => {
     }
 
   } else if (type === 'CALL_CANCELLED' || type === 'CALL_ENDED') {
-    console.log('🛑 [FCM] Call cancelled/ended, clearing notifications.');
+    const cancelledCallId = remoteMessage.data?.callId;
+    console.log(`🛑 [FCM] Call cancelled/ended for ${cancelledCallId}, clearing notifications & storage.`);
     await notifee.cancelAllNotifications();
     RNCallKeep.endAllCalls();
+    // 🔥 KEY FIX: Clear any pending call data so receiver doesn't see stale session
+    await AsyncStorage.removeItem('@pending_call_data');
+    await AsyncStorage.removeItem('@pending_call_action');
+    // Save cancellation marker so CallContext can guard against race conditions
+    if (cancelledCallId) {
+      await AsyncStorage.setItem('@call_cancelled_id', cancelledCallId);
+      // Auto-clear after 60 seconds to prevent permanent block
+      setTimeout(async () => {
+        try {
+          const stored = await AsyncStorage.getItem('@call_cancelled_id');
+          if (stored === cancelledCallId) {
+            await AsyncStorage.removeItem('@call_cancelled_id');
+          }
+        } catch (_) {}
+      }, 60000);
+    }
   }
 });
 
